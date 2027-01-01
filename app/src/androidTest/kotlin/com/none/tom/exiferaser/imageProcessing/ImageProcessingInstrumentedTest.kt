@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018-2026, Tom Geiselmann (tomgapplicationsdevelopment@gmail.com)
+ * Copyright (c) 2018-2027, Tom Geiselmann (tomgapplicationsdevelopment@gmail.com)
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy of this software
  * and associated documentation files (the "Software"), to deal in the Software without restriction,
@@ -22,26 +22,47 @@ package com.none.tom.exiferaser.imageProcessing
 
 import android.content.ContentResolver
 import android.content.Context
+import android.content.DialogInterface
 import android.net.Uri
+import android.os.Bundle
+import android.widget.EditText
 import androidx.annotation.RawRes
+import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.ViewModelProvider
+import androidx.navigation.fragment.NavHostFragment
+import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.cash.turbine.test
+import com.none.tom.exiferaser.ExifEraserActivity
 import com.none.tom.exiferaser.R
 import com.none.tom.exiferaser.UserImageSelectionProto
+import com.none.tom.exiferaser.core.di.DataStoreModule
 import com.none.tom.exiferaser.core.image.ImageDisplayNameRequest
 import com.none.tom.exiferaser.core.image.ImageMetadataSnapshot
 import com.none.tom.exiferaser.core.image.ImageProcessingProgress
 import com.none.tom.exiferaser.core.image.ImageProcessingStep
 import com.none.tom.exiferaser.core.image.ImageProcessingSummary
 import com.none.tom.exiferaser.core.provider.CameraFileProvider
+import com.none.tom.exiferaser.core.util.KEY_IMAGE_DISPLAY_NAME
+import com.none.tom.exiferaser.core.util.KEY_IMAGE_DISPLAY_NAME_REQUEST
+import com.none.tom.exiferaser.imageProcessing.business.ImageProcessingViewModel
 import com.none.tom.exiferaser.imageProcessing.data.ImageProcessingRepository
+import com.none.tom.exiferaser.imageProcessing.ui.ImageDisplayNameFragment
+import com.none.tom.exiferaser.imageProcessing.ui.ImageProcessingFragment
+import com.none.tom.exiferaser.main.data.SelectionRepository
+import com.none.tom.exiferaser.main.ui.MainFragmentDirections
+import com.none.tom.exiferaser.settings.data.SettingsRepository
 import java.io.File
 import java.io.FileOutputStream
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -49,6 +70,7 @@ import org.junit.runner.RunWith
 import strikt.api.expectThat
 import strikt.assertions.isA
 import strikt.assertions.isEqualTo
+import strikt.assertions.isGreaterThan
 import strikt.assertions.isNotEqualTo
 
 @RunWith(AndroidJUnit4::class)
@@ -452,6 +474,96 @@ class ImageProcessingInstrumentedTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun test_lateSaveAfterSkippingImage() = runBlocking {
+        val settings = DataStoreModule.provideDataStoreSettings(context)
+        val selection = DataStoreModule.provideDataStoreImageSources(context)
+        val previousSettings = settings.data.first()
+        val previousSelection = selection.data.first()
+        try {
+            SettingsRepository(context, settings, Dispatchers.IO).apply {
+                putEditFileNames(true).getOrThrow()
+                putShareByDefault(false).getOrThrow()
+                putAutoDelete(true).getOrThrow()
+            }
+            SelectionRepository(selection, Dispatchers.Default, Dispatchers.IO)
+                .putSelection(expectedUris.take(2))
+                .getOrThrow()
+            ActivityScenario.launch(ExifEraserActivity::class.java).use { scenario ->
+                checkLateSave(scenario)
+            }
+        } finally {
+            selection.updateData { previousSelection }
+            settings.updateData { previousSettings }
+        }
+    }
+
+    private suspend fun checkLateSave(scenario: ActivityScenario<ExifEraserActivity>) {
+        val directory = CameraFileProvider.getRootDirectory(context)
+        fun jpegFiles() = directory.listFiles().orEmpty()
+            .filter { it.extension == EXTENSION_JPEG || it.extension == "jpeg" }
+            .toSet()
+        val originals = jpegFiles()
+        lateinit var screen: ImageProcessingFragment
+        lateinit var viewModel: ImageProcessingViewModel
+        scenario.onActivity { activity ->
+            val host = activity.supportFragmentManager
+                .findFragmentById(R.id.container) as NavHostFragment
+            host.navController.navigate(MainFragmentDirections.mainToImageProcessing(Uri.EMPTY))
+            host.childFragmentManager.executePendingTransactions()
+            screen = host.childFragmentManager.primaryNavigationFragment as ImageProcessingFragment
+            viewModel = ViewModelProvider(screen)[ImageProcessingViewModel::class.java]
+        }
+        val state = viewModel.container.stateFlow
+        fun dialog(): AlertDialog? {
+            val fragments = screen.parentFragmentManager
+            fragments.executePendingTransactions()
+            return fragments.fragments.filterIsInstance<ImageDisplayNameFragment>()
+                .singleOrNull()?.dialog as? AlertDialog
+        }
+        suspend fun awaitRequest(index: Int) = withTimeout(10_000) {
+            val item = state.first { it.imageDisplayNameRequest?.index == index }
+            requireNotNull(item.imageDisplayNameRequest)
+        }
+        val first = awaitRequest(0)
+        expectThat(first.uri).isEqualTo(expectedUris.first())
+        scenario.onActivity {
+            requireNotNull(dialog()).getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
+        }
+        val pending = awaitRequest(1)
+        expectThat(pending.uri).isEqualTo(expectedUris[1])
+        scenario.onActivity {
+            val second = requireNotNull(dialog())
+            val input = requireNotNull(second.findViewById<EditText>(R.id.display_name))
+            input.setText(DISPLAY_NAME_EDITED)
+            screen.parentFragmentManager.setFragmentResult(
+                KEY_IMAGE_DISPLAY_NAME,
+                Bundle().apply {
+                    putParcelable(KEY_IMAGE_DISPLAY_NAME_REQUEST, first)
+                    putString(KEY_IMAGE_DISPLAY_NAME, "stale")
+                }
+            )
+            expectThat(dialog()).isEqualTo(second)
+            expectThat(input.text.toString()).isEqualTo(DISPLAY_NAME_EDITED)
+            expectThat(state.value.imageDisplayNameRequest).isEqualTo(pending)
+        }
+        expectThat(jpegFiles()).isEqualTo(originals)
+        scenario.onActivity {
+            requireNotNull(dialog()).getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+        }
+        val done = withTimeout(10_000) {
+            state.first { it.imageImageProcessingStep == ImageProcessingStep.FinishedBulk }
+        }
+        expectThat(done.imagesSavedCount).isEqualTo(1)
+        expectThat(done.imageProcessingSummaries.map { it.isImageSaved })
+            .isEqualTo(listOf(false, true))
+        val saved = done.imageProcessingSummaries.last()
+        expectThat(saved.displayName).isEqualTo(DISPLAY_NAME_EDITED)
+        val output = File(directory, "$DISPLAY_NAME_EDITED.${saved.extension}")
+        expectThat(jpegFiles()).isEqualTo(originals + output)
+        expectThat(output.length()).isGreaterThan(0L)
     }
 
     @Test

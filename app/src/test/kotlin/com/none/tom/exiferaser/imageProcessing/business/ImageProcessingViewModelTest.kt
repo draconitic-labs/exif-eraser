@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018-2026, Tom Geiselmann (tomgapplicationsdevelopment@gmail.com)
+ * Copyright (c) 2018-2027, Tom Geiselmann (tomgapplicationsdevelopment@gmail.com)
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy of this software
  * and associated documentation files (the "Software"), to deal in the Software without restriction,
@@ -65,14 +65,21 @@ class ImageProcessingViewModelTest {
             testScope = this,
             initialState = ImageProcessingState()
         ) {
-            val request = ImageDisplayNameRequest(
+            val first = ImageDisplayNameRequest(
                 index = 0,
                 uri = testUri,
                 displayName = "test",
                 extension = EXTENSION_JPEG
             )
-            val progress = ImageProcessingProgress(displayValue = 50)
-            val summary = testImageProcessingSummary.copy(displayName = "renamed")
+            // A selection can contain the same URI twice. Only the batch index differs.
+            val second = first.copy(index = 1)
+            val selection = testImagesSelection + testImagesSelection
+            val firstProgress = ImageProcessingProgress.calculate(0, selection.size)
+            val secondProgress = ImageProcessingProgress.calculate(1, selection.size)
+            val summary = testImageProcessingSummary.copy(
+                displayName = "renamed",
+                uri = Uri.parse("content://images/renamed.jpg")
+            )
             val summarySkipped = testImageProcessingSummary.copy(isImageSaved = false)
             coEvery {
                 settingsRepository.getDefaultDisplayNameSuffix()
@@ -91,7 +98,7 @@ class ImageProcessingViewModelTest {
             } returns true
             coEvery {
                 imageProcessingRepository.removeMetadata(
-                    protos = testImagesSelection,
+                    protos = selection,
                     treeUri = Uri.EMPTY,
                     displayNameSuffix = "",
                     isAutoDeleteEnabled = false,
@@ -103,7 +110,7 @@ class ImageProcessingViewModelTest {
                 val requestDisplayName =
                     lastArg<suspend (ImageDisplayNameRequest) -> String?>()
                 flow {
-                    repeat(2) {
+                    listOf(first, second).forEach { request ->
                         val displayName = requestDisplayName(request)
                         emit(
                             ImageProcessingStep.FinishedSingle(
@@ -112,41 +119,23 @@ class ImageProcessingViewModelTest {
                                 } else {
                                     summarySkipped
                                 },
-                                progress = progress
+                                progress = ImageProcessingProgress.calculate(
+                                    index = request.index,
+                                    count = selection.size
+                                )
                             )
                         )
                     }
                 }
             }
             containerHost.handleUserImagesSelection(
-                protos = testImagesSelection,
+                protos = selection,
                 treeUri = Uri.EMPTY
             )
             expectState {
-                copy(imageDisplayNameRequest = request)
+                copy(imageDisplayNameRequest = first)
             }
-            containerHost.handleImageDisplayName(request = request, displayName = "renamed")
-            expectState {
-                copy(imageDisplayNameRequest = null)
-            }
-            expectState {
-                copy(
-                    imageImageProcessingStep = ImageProcessingStep.FinishedSingle(
-                        imageProcessingSummary = summary,
-                        progress = progress
-                    ),
-                    imageProcessingSummaries = listOf(summary),
-                    uris = listOf(testUri),
-                    imagesWithMetadataCount = 1,
-                    imagesSavedCount = 1,
-                    imagesProcessedCount = 1,
-                    progress = progress
-                )
-            }
-            expectState {
-                copy(imageDisplayNameRequest = request)
-            }
-            containerHost.handleImageDisplayName(request = request, displayName = null)
+            containerHost.handleImageDisplayName(request = first, displayName = null)
             expectState {
                 copy(imageDisplayNameRequest = null)
             }
@@ -154,13 +143,42 @@ class ImageProcessingViewModelTest {
                 copy(
                     imageImageProcessingStep = ImageProcessingStep.FinishedSingle(
                         imageProcessingSummary = summarySkipped,
-                        progress = progress
+                        progress = firstProgress
                     ),
-                    imageProcessingSummaries = listOf(summary, summarySkipped),
-                    uris = listOf(testUri, testUri),
-                    imagesProcessedCount = 2
+                    imageProcessingSummaries = listOf(summarySkipped),
+                    uris = listOf(testUri),
+                    imagesProcessedCount = 1,
+                    progress = firstProgress
                 )
             }
+            expectState {
+                copy(imageDisplayNameRequest = second)
+            }
+            // A late Save from the skipped prompt must leave the second prompt pending.
+            containerHost.handleImageDisplayName(request = first, displayName = "stale")
+            testScheduler.runCurrent()
+            expectNoItems()
+
+            containerHost.handleImageDisplayName(request = second.copy(), displayName = "renamed")
+            expectState {
+                copy(imageDisplayNameRequest = null)
+            }
+            expectState {
+                copy(
+                    imageImageProcessingStep = ImageProcessingStep.FinishedSingle(
+                        imageProcessingSummary = summary,
+                        progress = secondProgress
+                    ),
+                    imageProcessingSummaries = listOf(summarySkipped, summary),
+                    uris = listOf(testUri, summary.uri),
+                    imagesWithMetadataCount = 1,
+                    imagesSavedCount = 1,
+                    imagesProcessedCount = 2,
+                    progress = secondProgress
+                )
+            }
+            containerHost.shareImages()
+            expectSideEffect(ImageProcessingSideEffect.ShareImages(arrayListOf(summary.uri)))
         }
     }
 
